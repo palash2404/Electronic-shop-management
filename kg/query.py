@@ -21,15 +21,28 @@ def load() -> Graph:
     return g
 
 
-def table(cols: list[str], rows: list[list[str]]) -> None:
+def table(cols: list[str], rows: list[list[str]]) -> None: #printing the res
     if not rows:
         print("(no rows)")
         return
-    widths = [max(len(c), *(len(r[i]) for r in rows)) for i, c in enumerate(cols)]
-    print("  ".join(c.ljust(w) for c, w in zip(cols, widths)))
-    print("  ".join("-" * w for w in widths))
-    for r in rows:
-        print("  ".join(v.ljust(w) for v, w in zip(r, widths)))
+    # Each column is as wide as its longest entry (the column name or a value).
+    widths = []
+    for i, name in enumerate(cols):
+        widest = len(name)
+        for row in rows:
+            widest = max(widest, len(row[i]))
+        widths.append(widest)
+
+    def line(values: list[str]) -> str:
+        padded = []
+        for value, width in zip(values, widths):
+            padded.append(value.ljust(width))
+        return "  ".join(padded)
+
+    print(line(cols))
+    print(line(["-" * width for width in widths]))
+    for row in rows:
+        print(line(row))
     print(f"({len(rows)} rows)")
 
 
@@ -40,8 +53,14 @@ def show(g: Graph, result) -> None:
         # Print ex:P01 rather than the full IRI.
         return g.namespace_manager.normalizeUri(term) if isinstance(term, URIRef) else str(term)
 
-    cols = [str(v) for v in result.vars]
-    table(cols, [[text(row[c]) for c in cols] for row in result])
+    cols = [str(var) for var in result.vars]       # the ?names from the SELECT line
+    rows = []
+    for row in result:
+        values = []
+        for col in cols:
+            values.append(text(row[col]))
+        rows.append(values)
+    table(cols, rows)
 
 
 def main() -> None:

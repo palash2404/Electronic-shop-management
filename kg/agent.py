@@ -168,7 +168,11 @@ def add_product(ctx: RunContext[Deps], product: NewProduct) -> str:
 def update_product(ctx: RunContext[Deps], product_id: str,
                    unit_price: float | None = None, stock_qty: int | None = None) -> str:
     """Change the price and/or the stock quantity of an existing product."""
-    changes = {k: v for k, v in (("unit_price", unit_price), ("stock_qty", stock_qty)) if v is not None}
+    changes = {}                              # only the fields the model asked to change
+    if unit_price is not None:
+        changes["unit_price"] = unit_price
+    if stock_qty is not None:
+        changes["stock_qty"] = stock_qty
     if not changes:
         return "Nothing to change: give unit_price, stock_qty or both."
     sets = ", ".join(f"{column} = ?" for column in changes)

@@ -119,8 +119,13 @@ def cas_ok(cas: str) -> bool:
     m = CAS.match(cas)
     if not m:
         return False
-    digits = (m.group(1) + m.group(2))[::-1]
-    return sum(int(d) * i for i, d in enumerate(digits, start=1)) % 10 == int(m.group(3))
+    digits = m.group(1) + m.group(2)          # every digit except the check digit
+    total = 0
+    weight = 1
+    for d in reversed(digits):                # from the right: weights 1, 2, 3, ...
+        total += int(d) * weight
+        weight += 1
+    return total % 10 == int(m.group(3))
 
 
 @dataclass
@@ -154,7 +159,10 @@ def make_plan(sheet: Datasheet, fetch=query) -> Plan:
 
     stated = sheet.manufacturer.strip()
     # "CellCore Co., Ltd." should still find CellCore: the longest known name inside the stated one.
-    maker = max((n for n in makers if n in stated.lower()), key=len, default=None)
+    maker = None
+    for name in makers:
+        if name in stated.lower() and (maker is None or len(name) > len(maker)):
+            maker = name
     plan = Plan(sheet.component_name.strip(), sheet.component_type, stated,
                 makers.get(maker), sheet.recyclable)
     if plan.manufacturer_id is None:
@@ -190,7 +198,11 @@ def make_plan(sheet: Datasheet, fetch=query) -> Plan:
         hazard = s.hazard_note if s.hazard_note and not NO_HAZARD.match(s.hazard_note) else None
         line = Line(known["name"] if known else name, cas, mass,
                     known["material_id"] if known else None, hazard)
-        same = next((x for x in plan.lines if (x.cas, x.name.lower()) == (line.cas, line.name.lower())), None)
+        same = None                   # is this material already in the plan?
+        for earlier in plan.lines:
+            if earlier.cas == line.cas and earlier.name.lower() == line.name.lower():
+                same = earlier
+                break
         if same:                      # listed twice, e.g. copper in two sub-parts
             same.mass_g = round(same.mass_g + mass, 3)
         else:
@@ -199,8 +211,13 @@ def make_plan(sheet: Datasheet, fetch=query) -> Plan:
 
 
 def _next_id(prefix: str, taken: list[str], offset: int = 0) -> str:
-    numbers = [int(t[len(prefix):]) for t in taken if t[len(prefix):].isdigit()]
-    return f"{prefix}{max(numbers, default=0) + 1 + offset:02d}"
+    """The next free ID, e.g. taken C01..C27 gives C28."""
+    highest = 0
+    for existing in taken:
+        number = existing[len(prefix):]       # "C27" -> "27"
+        if number.isdigit():
+            highest = max(highest, int(number))
+    return f"{prefix}{highest + 1 + offset:02d}"
 
 
 def statements(plan: Plan, fetch=query) -> tuple[str, list[tuple[str, tuple]]]:

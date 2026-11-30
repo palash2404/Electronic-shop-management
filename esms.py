@@ -14,12 +14,26 @@ def show(rows: list[dict]) -> None:
     if not rows:
         print("(no rows)")
         return
-    cols = list(rows[0])
-    widths = {c: max(len(c), *(len(str(r[c])) for r in rows)) for c in cols}
-    print("  ".join(c.ljust(widths[c]) for c in cols))
-    print("  ".join("-" * widths[c] for c in cols))
-    for r in rows:
-        print("  ".join(str(r[c]).ljust(widths[c]) for c in cols))
+    cols = list(rows[0])                 # column names, taken from the first row's keys
+
+    # Each column is as wide as its longest entry (the column name or a value).
+    widths = {}
+    for col in cols:
+        widest = len(col)
+        for row in rows:
+            widest = max(widest, len(str(row[col])))
+        widths[col] = widest
+
+    def line(values: list[str]) -> str:
+        padded = []
+        for col, value in zip(cols, values):
+            padded.append(str(value).ljust(widths[col]))
+        return "  ".join(padded)
+
+    print(line(cols))
+    print(line(["-" * widths[col] for col in cols]))
+    for row in rows:
+        print(line([row[col] for col in cols]))
 
 
 def menu(title: str, options: dict) -> None:

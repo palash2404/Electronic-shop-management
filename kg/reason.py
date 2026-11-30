@@ -8,7 +8,7 @@ a material. Both follow from the ontology:
   - the class definition: Product that contains some HazardousMaterial
                           =>  HazardousProduct
 """
-import owlrl
+import owlrl #library 
 from rdflib import RDF, Graph
 
 from kg.query import load, show

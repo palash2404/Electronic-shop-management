@@ -27,7 +27,13 @@ def main() -> None:
         sys.exit(f"No single query starts with '{sys.argv[1]}'.")
     with driver() as db:
         records, _, keys = db.execute_query(matches[0].read_text())
-    table(keys, [[text(r[k]) for k in keys] for r in records])
+    rows = []
+    for record in records:
+        values = []
+        for key in keys:
+            values.append(text(record[key]))
+        rows.append(values)
+    table(keys, rows)
 
 
 if __name__ == "__main__":

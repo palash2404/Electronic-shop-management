@@ -132,7 +132,13 @@ def load(data: Graph, verbose: bool = False) -> tuple[int, int]:
                         f"FOR (n:{label}) REQUIRE n.id IS UNIQUE")
         for name, sparql, cypher in STEPS:
             result = data.query(PREFIXES + sparql)
-            rows = [{str(v): plain(row[v]) for v in result.vars} for row in result]
+            # One dict per result row, e.g. {"id": "P01", "name": "Voltaris Pulse 6"}.
+            rows = []
+            for row in result:
+                values = {}
+                for var in result.vars:
+                    values[str(var)] = plain(row[var])
+                rows.append(values)
             session.run(f"UNWIND $rows AS row {cypher}", rows=rows)
             if verbose:
                 print(f"  {name:<14} {len(rows)}")

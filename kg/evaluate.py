@@ -81,9 +81,17 @@ def score_extraction(output: dict, gold: dict) -> dict[str, float]:
     precision = len(hit) / len(got) if got else 0.0
     recall = len(hit) / len(want)
     f1 = 2 * precision * recall / (precision + recall) if hit else 0.0
-    mass = mean(abs(got[k]["mass_g"] - want[k]["mass_g"]) <= max(0.02 * want[k]["mass_g"], 0.001)
-                for k in hit) if hit else 0.0
-    hazard = mean(got[k]["hazard"] == (k in gold["hazardous"]) for k in hit) if hit else 0.0
+    # For the materials found in both: is the mass within 2 %, and is the hazard flag right?
+    mass_ok = 0
+    hazard_ok = 0
+    for k in hit:
+        allowed = max(0.02 * want[k]["mass_g"], 0.001)
+        if abs(got[k]["mass_g"] - want[k]["mass_g"]) <= allowed:
+            mass_ok += 1
+        if got[k]["hazard"] == (k in gold["hazardous"]):
+            hazard_ok += 1
+    mass = mass_ok / len(hit) if hit else 0.0
+    hazard = hazard_ok / len(hit) if hit else 0.0
     return {"fields": fields, "precision": precision, "recall": recall,
             "f1": f1, "mass": mass, "hazard": hazard}
 
@@ -101,19 +109,41 @@ def score_answer(answer: str, expected: list, universe: list[str]) -> tuple[bool
 
     # Which names does the reply mention? Longest first, and each match is removed,
     # so "Pulse 6" is not found inside "Pulse 6 Lite".
+    names = set(universe)
+    for v in expected:
+        if isinstance(v, str):
+            names.add(v)
     mentioned = set()
-    for name in sorted({*universe, *(v for v in expected if isinstance(v, str))}, key=len, reverse=True):
+    for name in sorted(names, key=len, reverse=True):
         if name.lower() in text:
             mentioned.add(name)
             text = text.replace(name.lower(), " ")
 
-    missing = [str(v) for v in expected
-               if (not any(abs(n - v) < 0.005 for n in numbers) if isinstance(v, (int, float))
-                   else v not in mentioned)]
-    extra = [name for name in universe if name in mentioned and name not in expected]
-    comment = "; ".join(part for part in (f"missing: {', '.join(missing)}" if missing else "",
-                                          f"wrong extra: {', '.join(extra)}" if extra else "") if part)
-    return not missing and not extra, comment
+    # Every expected value must appear: a number (to within 0.005) or a name.
+    missing = []
+    for v in expected:
+        if isinstance(v, (int, float)):
+            found = False
+            for n in numbers:
+                if abs(n - v) < 0.005:
+                    found = True
+            if not found:
+                missing.append(str(v))
+        elif v not in mentioned:
+            missing.append(str(v))
+
+    # No other candidate may be named.
+    extra = []
+    for name in universe:
+        if name in mentioned and name not in expected:
+            extra.append(name)
+
+    parts = []
+    if missing:
+        parts.append(f"missing: {', '.join(missing)}")
+    if extra:
+        parts.append(f"wrong extra: {', '.join(extra)}")
+    return not missing and not extra, "; ".join(parts)
 
 
 def true_answers(questions: list[dict]) -> list[dict]:
@@ -121,7 +151,11 @@ def true_answers(questions: list[dict]) -> list[dict]:
     from kg.to_neo4j import driver
 
     def values(db, cypher: str) -> list:
-        return [v for record in db.execute_query(cypher).records for v in record.values()]
+        result = []
+        for record in db.execute_query(cypher).records:
+            for v in record.values():
+                result.append(v)
+        return result
 
     with driver() as db:
         return [{"input": q["question"],
