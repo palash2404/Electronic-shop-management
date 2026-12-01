@@ -32,7 +32,9 @@ def validate(data: Graph) -> tuple[bool, list[dict]]:
         """ex:P01 for an IRI, the plain value for a literal, '' for nothing."""
         if term is None:
             return ""
-        return data.namespace_manager.normalizeUri(term) if isinstance(term, URIRef) else str(term)
+        if isinstance(term, URIRef):
+            return data.namespace_manager.normalizeUri(term)
+        return str(term)
 
     findings = []
     for result in report.subjects(RDF.type, SH.ValidationResult):
@@ -43,24 +45,51 @@ def validate(data: Graph) -> tuple[bool, list[dict]]:
             "value": short(report.value(result, SH.value)),
             "message": str(report.value(result, SH.resultMessage)),
         })
-    findings.sort(key=lambda f: (f["severity"], f["node"], f["path"]))
-    return not any(f["severity"] == "Violation" for f in findings), findings
+
+    def sort_order(finding: dict) -> tuple:
+        return finding["severity"], finding["node"], finding["path"]
+
+    findings.sort(key=sort_order)
+
+    ok = True
+    for finding in findings:
+        if finding["severity"] == "Violation":
+            ok = False
+    return ok, findings
 
 
 def main() -> None:
-    path = Path(sys.argv[1] if len(sys.argv) > 1 else "graph/data.ttl")
+    if len(sys.argv) > 1:
+        path = Path(sys.argv[1])              # the file typed after the command
+    else:
+        path = Path("graph/data.ttl")
     data = Graph().parse(path)
     ok, findings = validate(data)
 
-    violations = sum(f["severity"] == "Violation" for f in findings)
-    print(f"{path}: {len(data)} triples, {violations} violations, "
-          f"{len(findings) - violations} warnings")
-    for f in findings:
-        where = " ".join(x for x in (f["node"], f["path"]) if x)
-        value = f" (value: {f['value']})" if f["value"] else ""
-        print(f"  {f['severity']:<9} {where}{value}\n            {f['message']}")
-    print("VALID" if ok else "INVALID")
-    sys.exit(0 if ok else 1)
+    violations = 0
+    warnings = 0
+    for finding in findings:
+        if finding["severity"] == "Violation":
+            violations += 1
+        else:
+            warnings += 1
+    print(f"{path}: {len(data)} triples, {violations} violations, {warnings} warnings")
+
+    for finding in findings:
+        where = finding["node"]
+        if finding["path"]:                   # the RoHS rule has no path
+            where += " " + finding["path"]
+        if finding["value"]:                  # a missing value has nothing to show
+            where += f" (value: {finding['value']})"
+        print(f"  {finding['severity']:<9} {where}")
+        print(f"            {finding['message']}")
+
+    if ok:
+        print("VALID")
+        sys.exit(0)
+    else:
+        print("INVALID")
+        sys.exit(1)
 
 
 if __name__ == "__main__":

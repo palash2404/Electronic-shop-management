@@ -1,5 +1,5 @@
 # Products that contain a hazardous material.
-# SQL needs four joins for this (see hazardous_products in esms.py).
+# SQL needs three joins across 4 tables for this (see hazardous_products in esms.py).
 # Here it is one path: product -> hasPart -> containsMaterial -> material.
 PREFIX eshop: <http://example.org/eshop#>
 PREFIX rdfs:  <http://www.w3.org/2000/01/rdf-schema#>

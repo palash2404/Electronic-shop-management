@@ -60,7 +60,7 @@ def show(g: Graph, result) -> None:
         for col in cols:
             values.append(text(row[col]))
         rows.append(values)
-    table(cols, rows)
+    table(cols, rows) #print
 
 
 def main() -> None:
