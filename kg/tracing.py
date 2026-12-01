@@ -28,7 +28,9 @@ def setup_tracing() -> bool:
     Call this after load_dotenv(), so the keys are already in the environment.
     """
     global _on
-    if not (os.environ.get("LANGFUSE_PUBLIC_KEY") and os.environ.get("LANGFUSE_SECRET_KEY")):
+    public_key = os.environ.get("LANGFUSE_PUBLIC_KEY")
+    secret_key = os.environ.get("LANGFUSE_SECRET_KEY")
+    if not public_key or not secret_key:
         return False
     # Keeps these traces apart from a deployed version's in dashboards and evaluations.
     os.environ.setdefault("LANGFUSE_TRACING_ENVIRONMENT", "development")

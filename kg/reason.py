@@ -30,7 +30,10 @@ def infer(g: Graph) -> Graph:
 
 
 def count(g: Graph, cls) -> int:
-    return len(set(g.subjects(RDF.type, cls)))
+    found = set()                             # a set keeps each thing only once
+    for thing in g.subjects(RDF.type, cls):
+        found.add(thing)
+    return len(found)
 
 
 def main() -> None:

@@ -20,6 +20,7 @@ This replaces everything in the Neo4j database it connects to.
 """
 import os
 import sys
+from decimal import Decimal
 
 from neo4j import GraphDatabase
 from rdflib import Graph
@@ -111,49 +112,92 @@ UNIQUE_ID = ["Manufacturer", "Material", "Component", "Product", "Customer", "Bi
 def driver():
     """Connect to the local Neo4j. Set NEO4J_URI, NEO4J_USER, NEO4J_PASSWORD to override."""
     uri = os.environ.get("NEO4J_URI", "bolt://localhost:7687")
-    user, password = os.environ.get("NEO4J_USER"), os.environ.get("NEO4J_PASSWORD")
-    return GraphDatabase.driver(uri, auth=(user, password) if user else None)
+    user = os.environ.get("NEO4J_USER")
+    password = os.environ.get("NEO4J_PASSWORD")
+    if user:
+        login = (user, password)
+    else:
+        login = None                          # a local Neo4j without a login
+    return GraphDatabase.driver(uri, auth=login)
 
 
 def plain(value):
     """An RDF literal as a value Neo4j can store. Decimals become floats, dates stay text."""
     if value is None:
         return None
-    py = value.toPython()
-    return py if isinstance(py, (bool, int, str)) else float(py) if hasattr(py, "as_tuple") else str(py)
+    py = value.toPython()                     # rdflib literal -> normal Python value
+    if isinstance(py, (bool, int, str)):
+        return py                             # Neo4j can store these as they are
+    if isinstance(py, Decimal):
+        return float(py)                      # 0.3 as a Decimal -> 0.3 as a float
+    return str(py)                            # everything else, e.g. a date -> text
+
+
+def read_rows(data: Graph, sparql: str) -> list[dict]:
+    """Run one SPARQL query on the RDF graph. Returns one dict per result row,
+    e.g. {"id": "P01", "name": "Voltaris Pulse 6"}."""
+    result = data.query(PREFIXES + sparql)
+    rows = []
+    for row in result:
+        values = {}
+        for var in result.vars:               # each ?name in the SELECT line
+            column = str(var)
+            values[column] = plain(row[var])
+        rows.append(values)
+    return rows
+
+
+def clear(session) -> None:
+    """Delete every node and every relationship in the Neo4j database."""
+    session.run("MATCH (n) DETACH DELETE n")
+
+
+def create_constraints(session) -> None:
+    """Make sure that no two nodes of the same kind can have the same id."""
+    for label in UNIQUE_ID:
+        constraint_name = label.lower() + "_id"
+        session.run(f"CREATE CONSTRAINT {constraint_name} IF NOT EXISTS "
+                    f"FOR (n:{label}) REQUIRE n.id IS UNIQUE")
+
+
+def count(session, cypher: str) -> int:
+    """Run a Cypher query that returns one number, called c."""
+    record = session.run(cypher).single()
+    return record["c"]
 
 
 def load(data: Graph, verbose: bool = False) -> tuple[int, int]:
     """Replace the Neo4j database with this RDF graph. Returns (nodes, relationships)."""
-    with driver() as db, db.session() as session:
-        session.run("MATCH (n) DETACH DELETE n")
-        for label in UNIQUE_ID:
-            session.run(f"CREATE CONSTRAINT {label.lower()}_id IF NOT EXISTS "
-                        f"FOR (n:{label}) REQUIRE n.id IS UNIQUE")
-        for name, sparql, cypher in STEPS:
-            result = data.query(PREFIXES + sparql)
-            # One dict per result row, e.g. {"id": "P01", "name": "Voltaris Pulse 6"}.
-            rows = []
-            for row in result:
-                values = {}
-                for var in result.vars:
-                    values[str(var)] = plain(row[var])
-                rows.append(values)
-            session.run(f"UNWIND $rows AS row {cypher}", rows=rows)
-            if verbose:
-                print(f"  {name:<14} {len(rows)}")
-        nodes = session.run("MATCH (n) RETURN count(n) AS c").single()["c"]
-        rels = session.run("MATCH ()-[r]->() RETURN count(r) AS c").single()["c"]
-    return nodes, rels
+    with driver() as db:
+        with db.session() as session:
+            clear(session)
+            create_constraints(session)
+
+            for step in STEPS:
+                name, sparql, cypher = step
+                rows = read_rows(data, sparql)                               # read from RDF
+                session.run("UNWIND $rows AS row " + cypher, rows=rows)      # write to Neo4j
+                if verbose:
+                    print(f"  {name:<14} {len(rows)}")
+
+            nodes = count(session, "MATCH (n) RETURN count(n) AS c")
+            relationships = count(session, "MATCH ()-[r]->() RETURN count(r) AS c")
+    return nodes, relationships
 
 
 def main() -> None:
+    # 1. Read the RDF data.
     data = Graph().parse(GRAPH_DIR / "data.ttl")
+
+    # 2. Check it. Invalid data is never loaded.
     ok, findings = validate(data)
     if not ok:
-        sys.exit(f"Not loading: the data has {len(findings)} SHACL findings. Run kg.validate.")
-    nodes, rels = load(data, verbose=True)
-    print(f"Loaded {nodes} nodes and {rels} relationships from {len(data)} triples.")
+        print(f"Not loading: the data has {len(findings)} SHACL findings. Run kg.validate.", file=sys.stderr)
+        sys.exit(1)
+
+    # 3. Load it into Neo4j and report.
+    nodes, relationships = load(data, verbose=True)
+    print(f"Loaded {nodes} nodes and {relationships} relationships from {len(data)} triples.")
 
 
 if __name__ == "__main__":

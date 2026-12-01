@@ -51,7 +51,9 @@ def show(g: Graph, result) -> None:
         if term is None:
             return ""
         # Print ex:P01 rather than the full IRI.
-        return g.namespace_manager.normalizeUri(term) if isinstance(term, URIRef) else str(term)
+        if isinstance(term, URIRef):
+            return g.namespace_manager.normalizeUri(term)
+        return str(term)
 
     cols = [str(var) for var in result.vars]       # the ?names from the SELECT line
     rows = []
@@ -64,19 +66,32 @@ def show(g: Graph, result) -> None:
 
 
 def main() -> None:
-    args = [a for a in sys.argv[1:] if a != "--reason"]
+    args = []                                 # what was typed, without --reason
+    for arg in sys.argv[1:]:
+        if arg != "--reason":
+            args.append(arg)
+
     files = sorted(QUERY_DIR.glob("*.rq"))
     if not args:
-        print("Queries:", *(f"  {f.stem}" for f in files), sep="\n")
+        print("Queries:")
+        for file in files:
+            print(f"  {file.stem}")           # stem: the file name without .rq
         return
-    matches = [f for f in files if f.stem.startswith(args[0])]
+
+    matches = []
+    for file in files:
+        if file.stem.startswith(args[0]):
+            matches.append(file)
     if len(matches) != 1:
         sys.exit(f"No single query starts with '{args[0]}'.")
     g = load()
     if "--reason" in sys.argv:
         from kg.reason import infer
         infer(g)
-    show(g, g.query(matches[0].read_text()))
+
+    sparql = matches[0].read_text()
+    result = g.query(sparql)
+    show(g, result)
 
 
 if __name__ == "__main__":

@@ -42,11 +42,20 @@ def checked_write(statements: list[tuple[str, tuple]]) -> str:
                 changed += cur.rowcount
             if changed == 0:
                 raise Rejected(["Nothing matched, so nothing was changed. Check the ID."])
-            graph = build(lambda sql: cur.execute(sql).fetchall())
+
+            def fetch(sql: str) -> list[dict]:
+                # Reads through the open transaction, so it sees the unsaved change.
+                return cur.execute(sql).fetchall()
+
+            graph = build(fetch)
             ok, findings = validate(graph)
             if not ok:
-                raise Rejected([f"{f['node']} {f['path']}: {f['message']}".replace("  ", " ")
-                                for f in findings if f["severity"] == "Violation"])
+                reasons = []
+                for finding in findings:
+                    if finding["severity"] == "Violation":
+                        reason = f"{finding['node']} {finding['path']}: {finding['message']}"
+                        reasons.append(reason.replace("  ", " "))
+                raise Rejected(reasons)
     except Error as e:
         raise Rejected([f"Database constraint: {e}"]) from e
 

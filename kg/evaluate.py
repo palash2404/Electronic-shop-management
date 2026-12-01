@@ -39,18 +39,28 @@ EXTRACTION_METRICS = ["fields", "precision", "recall", "f1", "mass", "hazard"]
 
 # ---------- scoring: datasheet extraction ----------
 
+def simplify(name: str) -> str:
+    """Lower case, with everything except letters and digits turned into spaces."""
+    return re.sub(r"[^a-z0-9]+", " ", name.lower()).strip()
+
+
 def same_name(a: str, b: str) -> bool:
     """True if one name contains the other, ignoring case and punctuation."""
-    a, b = (re.sub(r"[^a-z0-9]+", " ", x.lower()).strip() for x in (a, b))
-    return bool(a) and bool(b) and (a in b or b in a)
+    a = simplify(a)
+    b = simplify(b)
+    if a == "" or b == "":
+        return False
+    return a in b or b in a
 
 
 def plan_output(plan: Plan) -> dict:
+    materials = []
+    for line in plan.lines:
+        materials.append({"name": line.name, "cas": line.cas, "mass_g": line.mass_g,
+                          "hazard": line.hazard_note is not None})
     return {"component_name": plan.name, "component_type": plan.component_type,
             "manufacturer": plan.manufacturer, "recyclable": plan.recyclable,
-            "materials": [{"name": x.name, "cas": x.cas, "mass_g": x.mass_g,
-                           "hazard": x.hazard_note is not None} for x in plan.lines],
-            "problems": plan.problems}
+            "materials": materials, "problems": plan.problems}
 
 
 def score_extraction(output: dict, gold: dict) -> dict[str, float]:
@@ -75,12 +85,22 @@ def score_extraction(output: dict, gold: dict) -> dict[str, float]:
     def key(m: dict) -> str:
         return m["cas"] or m["name"].lower()
 
-    want = {key(m): m for m in gold["materials"]}
-    got = {key(m): m for m in output["materials"]}
-    hit = want.keys() & got.keys()
-    precision = len(hit) / len(got) if got else 0.0
+    want = {}                                 # what the answer key says
+    for m in gold["materials"]:
+        want[key(m)] = m
+    got = {}                                  # what the model found
+    for m in output["materials"]:
+        got[key(m)] = m
+    hit = want.keys() & got.keys()            # the materials that are in both
+
+    precision = 0.0
+    if got:
+        precision = len(hit) / len(got)
     recall = len(hit) / len(want)
-    f1 = 2 * precision * recall / (precision + recall) if hit else 0.0
+    f1 = 0.0
+    if hit:
+        f1 = 2 * precision * recall / (precision + recall)
+
     # For the materials found in both: is the mass within 2 %, and is the hazard flag right?
     mass_ok = 0
     hazard_ok = 0
@@ -90,8 +110,11 @@ def score_extraction(output: dict, gold: dict) -> dict[str, float]:
             mass_ok += 1
         if got[k]["hazard"] == (k in gold["hazardous"]):
             hazard_ok += 1
-    mass = mass_ok / len(hit) if hit else 0.0
-    hazard = hazard_ok / len(hit) if hit else 0.0
+    mass = 0.0
+    hazard = 0.0
+    if hit:
+        mass = mass_ok / len(hit)
+        hazard = hazard_ok / len(hit)
     return {"fields": fields, "precision": precision, "recall": recall,
             "f1": f1, "mass": mass, "hazard": hazard}
 
@@ -105,7 +128,9 @@ def score_answer(answer: str, expected: list, universe: list[str]) -> tuple[bool
     """Is the reply right? It must contain every expected value, and it must not
     name any other candidate (universe: all names of that kind, e.g. all products)."""
     text = answer.lower()
-    numbers = [float(n.replace(",", "")) for n in NUMBER.findall(answer)]
+    numbers = []
+    for found_text in NUMBER.findall(answer):
+        numbers.append(float(found_text.replace(",", "")))      # "1,250.5" -> 1250.5
 
     # Which names does the reply mention? Longest first, and each match is removed,
     # so "Pulse 6" is not found inside "Pulse 6 Lite".
@@ -157,11 +182,16 @@ def true_answers(questions: list[dict]) -> list[dict]:
                 result.append(v)
         return result
 
+    answers = []
     with driver() as db:
-        return [{"input": q["question"],
-                 "expected_output": {"values": values(db, q["cypher"]),
-                                     "universe": values(db, q["universe"]) if "universe" in q else []}}
-                for q in questions]
+        for q in questions:
+            expected = values(db, q["cypher"])
+            universe = []
+            if "universe" in q:
+                universe = values(db, q["universe"])
+            answers.append({"input": q["question"],
+                            "expected_output": {"values": expected, "universe": universe}})
+    return answers
 
 
 # ---------- the two experiments ----------
@@ -178,37 +208,66 @@ async def patiently(call, waits: int = 5):
                 raise
             await asyncio.sleep(62)
 
+
 def run_extraction(model: str, limit: int | None) -> tuple[list[str], list[list], dict]:
     from langfuse import Evaluation, get_client
 
     gold = json.loads((SHEETS / "gold.json").read_text())
-    data = [{"input": {"file": name, "text": read_sheet(SHEETS / name)}, "expected_output": answer}
-            for name, answer in list(gold.items())[:limit]]
+    data = []
+    for name, answer in list(gold.items())[:limit]:
+        data.append({"input": {"file": name, "text": read_sheet(SHEETS / name)},
+                     "expected_output": answer})
 
     async def task(*, item, **_):
         start = time.time()
         try:
-            sheet = (await extractor.run(item["input"]["text"], model=model,
-                                         model_settings=settings(model))).output
-            output = plan_output(make_plan(sheet))
+            result = await extractor.run(item["input"]["text"], model=model,
+                                         model_settings=settings(model))
+            plan = make_plan(result.output)
+            output = plan_output(plan)
         except Exception as e:          # the model gave up, or the server is down
             output = {"error": f"{type(e).__name__}: {e}"}
-        return output | {"seconds": round(time.time() - start)}
+        output["seconds"] = round(time.time() - start)
+        return output
 
     def evaluator(*, output, expected_output, **_):
-        return [Evaluation(name=k, value=v) for k, v in score_extraction(output, expected_output).items()]
+        evaluations = []
+        for metric, score in score_extraction(output, expected_output).items():
+            evaluations.append(Evaluation(name=metric, value=score))
+        return evaluations
 
     result = get_client().run_experiment(name="datasheet-extraction", run_name=f"{model} {date.today()}",
                                          data=data, task=task, evaluators=[evaluator], max_concurrency=1)
-    rows, items = [], []
+    rows = []                                 # for the printed table
+    items = []                                # for the saved JSON file
     for r in result.item_results:
-        scores = {e.name: e.value for e in r.evaluations}
-        note = r.output.get("error") or "; ".join(r.output["problems"])
-        rows.append([r.item["input"]["file"], *(f"{scores[m]:.2f}" for m in EXTRACTION_METRICS),
-                     f"{r.output['seconds']}s", note[:60]])
-        items.append({"file": r.item["input"]["file"], "scores": scores, "output": r.output})
-    summary = {m: round(mean(i["scores"][m] for i in items), 3) for m in EXTRACTION_METRICS}
-    rows.append(["MEAN", *(f"{summary[m]:.2f}" for m in EXTRACTION_METRICS), "", ""])
+        scores = {}
+        for evaluation in r.evaluations:
+            scores[evaluation.name] = evaluation.value
+
+        note = r.output.get("error")
+        if not note:
+            note = "; ".join(r.output["problems"])
+
+        file = r.item["input"]["file"]
+        row = [file]
+        for metric in EXTRACTION_METRICS:
+            row.append(f"{scores[metric]:.2f}")
+        row.append(f"{r.output['seconds']}s")
+        row.append(note[:60])
+        rows.append(row)
+        items.append({"file": file, "scores": scores, "output": r.output})
+
+    # The last row: the mean of each metric over all datasheets.
+    summary = {}
+    mean_row = ["MEAN"]
+    for metric in EXTRACTION_METRICS:
+        values = []
+        for item in items:
+            values.append(item["scores"][metric])
+        summary[metric] = round(mean(values), 3)
+        mean_row.append(f"{summary[metric]:.2f}")
+    rows.append(mean_row + ["", ""])
     return ["datasheet", *EXTRACTION_METRICS, "time", "note"], rows, {"summary": summary, "items": items}
 
 
@@ -218,10 +277,15 @@ def run_questions(model: str, limit: int | None) -> tuple[list[str], list[list],
 
     data = true_answers(json.loads(QUESTIONS.read_text())[:limit])
 
+    def always_no(summary: str) -> bool:
+        return False                          # an evaluation must never change the data
+
     async def task(*, item, **_):
-        try:    # confirm always says no: an evaluation must never change the data
-            result, seconds = await patiently(lambda: agent.run(
-                item["input"], model=model, deps=Deps(confirm=lambda _: False), model_settings=run_settings()))
+        async def ask():
+            return await agent.run(item["input"], model=model, deps=Deps(confirm=always_no),
+                                   model_settings=run_settings())
+        try:
+            result, seconds = await patiently(ask)
             return {"answer": result.output, "seconds": seconds}
         except Exception as e:
             return {"answer": f"ERROR: {type(e).__name__}: {e}", "seconds": 0}
@@ -232,17 +296,25 @@ def run_questions(model: str, limit: int | None) -> tuple[list[str], list[list],
 
     result = get_client().run_experiment(name="shop-questions", run_name=f"{model} {date.today()}",
                                          data=data, task=task, evaluators=[evaluator], max_concurrency=1)
-    rows, items = [], []
+    rows = []                                 # for the printed table
+    items = []                                # for the saved JSON file
+    right = 0
     for n, r in enumerate(result.item_results, start=1):
         verdict = r.evaluations[0]
-        rows.append([str(n), r.item["input"][:58], "yes" if verdict.value else "NO",
-                     f"{r.output['seconds']}s", (verdict.comment or "")[:50]])
+        comment = verdict.comment or ""
+        if verdict.value:
+            right += 1
+            correct_text = "yes"
+        else:
+            correct_text = "NO"
+        rows.append([str(n), r.item["input"][:58], correct_text,
+                     f"{r.output['seconds']}s", comment[:50]])
         items.append({"question": r.item["input"], "expected": r.item["expected_output"]["values"],
                       "correct": bool(verdict.value), "comment": verdict.comment, **r.output})
-    right = sum(i["correct"] for i in items)
     rows.append(["", "TOTAL", f"{right}/{len(items)}", "", ""])
-    return ["#", "question", "correct", "time", "why not"], rows, \
-        {"summary": {"correct": right, "of": len(items)}, "items": items}
+    cols = ["#", "question", "correct", "time", "why not"]
+    details = {"summary": {"correct": right, "of": len(items)}, "items": items}
+    return cols, rows, details
 
 
 def main() -> None:
@@ -255,10 +327,15 @@ def main() -> None:
     model = os.environ.get("ESHOP_MODEL", DEFAULT_MODEL)
 
     args = sys.argv[1:]
-    kind = args[0] if args else ""
+    kind = ""
+    if args:
+        kind = args[0]
     if kind not in ("extraction", "questions"):
         sys.exit("Usage: python -m kg.evaluate extraction|questions [--limit N]")
-    limit = int(args[args.index("--limit") + 1]) if "--limit" in args else None
+    limit = None
+    if "--limit" in args:
+        position = args.index("--limit")
+        limit = int(args[position + 1])       # the number after --limit
 
     tracing = setup_tracing()
     if not tracing:      # without keys the Langfuse client only complains that it is off
@@ -267,12 +344,19 @@ def main() -> None:
     thinking = kind == "questions" or "extra_body" not in settings(model)
     print(f"Evaluating {kind} with {model} (thinking {'on' if thinking else 'off'}, "
           f"Langfuse {'on' if tracing else 'off'}) ...")
-    cols, rows, details = (run_extraction if kind == "extraction" else run_questions)(model, limit)
+    if kind == "extraction":
+        cols, rows, details = run_extraction(model, limit)
+    else:
+        cols, rows, details = run_questions(model, limit)
     print()
     table(cols, rows)
 
     RESULTS.mkdir(parents=True, exist_ok=True)
-    out = RESULTS / f"{kind}__{re.sub(r'[^A-Za-z0-9.-]+', '_', model)}{'__thinking' if thinking and kind == 'extraction' else ''}.json"
+    safe_model = re.sub(r"[^A-Za-z0-9.-]+", "_", model)     # a model name may contain / or :
+    file_name = f"{kind}__{safe_model}"
+    if thinking and kind == "extraction":
+        file_name += "__thinking"
+    out = RESULTS / f"{file_name}.json"
     out.write_text(json.dumps({"kind": kind, "model": model, "thinking": thinking,
                                "date": str(date.today()), **details},
                               indent=2, ensure_ascii=False) + "\n")

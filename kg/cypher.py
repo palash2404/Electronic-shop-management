@@ -13,20 +13,33 @@ QUERY_DIR = GRAPH_DIR / "cypher"
 
 def text(value) -> str:
     if isinstance(value, list):
-        return ", ".join(str(v) for v in value)
-    return "" if value is None else str(value)
+        parts = []
+        for v in value:
+            parts.append(str(v))
+        return ", ".join(parts)
+    if value is None:
+        return ""
+    return str(value)
 
 
 def main() -> None:
     files = sorted(QUERY_DIR.glob("*.cypher"))
     if len(sys.argv) < 2:
-        print("Queries:", *(f"  {f.stem}" for f in files), sep="\n")
+        print("Queries:")
+        for file in files:
+            print(f"  {file.stem}")           # stem: the file name without .cypher
         return
-    matches = [f for f in files if f.stem.startswith(sys.argv[1])]
+
+    matches = []
+    for file in files:
+        if file.stem.startswith(sys.argv[1]):
+            matches.append(file)
     if len(matches) != 1:
         sys.exit(f"No single query starts with '{sys.argv[1]}'.")
+
+    cypher = matches[0].read_text()
     with driver() as db:
-        records, _, keys = db.execute_query(matches[0].read_text())
+        records, _, keys = db.execute_query(cypher)
     rows = []
     for record in records:
         values = []

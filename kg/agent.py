@@ -116,16 +116,26 @@ def run_settings() -> dict | None:
     possible output is larger than that limit, so a cap is needed there.
     """
     cap = os.environ.get("ESHOP_MAX_TOKENS")
-    return {"max_tokens": int(cap)} if cap else None
+    if cap:
+        return {"max_tokens": int(cap)}
+    return None
 
 
 def _plain(value):
     """Neo4j dates and times are not JSON types; send them to the model as text."""
     if isinstance(value, dict):
-        return {k: _plain(v) for k, v in value.items()}
+        converted = {}
+        for k, v in value.items():
+            converted[k] = _plain(v)          # the value may be a dict or list itself
+        return converted
     if isinstance(value, (list, tuple)):
-        return [_plain(v) for v in value]
-    return value if isinstance(value, (str, int, float, bool, type(None))) else str(value)
+        items = []
+        for v in value:
+            items.append(_plain(v))
+        return items
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    return str(value)
 
 
 @agent.tool_plain
@@ -136,15 +146,21 @@ def query_graph(cypher: str) -> list[dict] | str:
     and to look up IDs before a change. Write statements are refused.
     """
     try:
-        with driver() as db, db.session(default_access_mode=READ_ACCESS) as session:
-            rows = [_plain(r.data()) for r in session.run(cypher)]
+        with driver() as db:
+            with db.session(default_access_mode=READ_ACCESS) as session:
+                rows = []
+                for record in session.run(cypher):
+                    rows.append(_plain(record.data()))
     except Exception as e:  # syntax errors, write attempts, Neo4j not running
         return f"Query failed: {e}"
     if not rows:
         return ("0 rows. A wrong relationship direction or a misspelled name also gives 0 rows: "
                 "check the query against the schema, and run a corrected one if you find a mistake.")
     if len(rows) > MAX_ROWS:
-        return rows[:MAX_ROWS] + [{"note": f"{len(rows) - MAX_ROWS} more rows not shown; narrow the query"}]
+        hidden = len(rows) - MAX_ROWS
+        shown = rows[:MAX_ROWS]
+        shown.append({"note": f"{hidden} more rows not shown; narrow the query"})
+        return shown
     return rows
 
 
@@ -152,16 +168,23 @@ def query_graph(cypher: str) -> list[dict] | str:
 def add_product(ctx: RunContext[Deps], product: NewProduct) -> str:
     """Add a new product together with its components."""
     p = product
-    parts = ", ".join(f"{x.quantity}x {x.component_id}" for x in p.parts) or "no parts"
     statements = [("INSERT INTO product (product_id, name, category, manufacturer_id, unit_price,"
                    " stock_qty, release_year, item_condition) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                    (p.product_id, p.name, p.category, p.manufacturer_id, p.unit_price,
                     p.stock_qty, p.release_year, p.condition))]
-    statements += [("INSERT INTO product_component (product_id, component_id, quantity) VALUES (?, ?, ?)",
-                    (p.product_id, x.component_id, x.quantity)) for x in p.parts]
-    return _write(ctx, f"Add {p.condition} product {p.product_id} '{p.name}' ({p.category}, "
-                       f"{p.manufacturer_id}, €{p.unit_price:.2f}, stock {p.stock_qty}) with {parts}",
-                  statements)
+    part_texts = []                           # e.g. ["1x C01", "3x C25"]
+    for part in p.parts:
+        statements.append(("INSERT INTO product_component (product_id, component_id, quantity) VALUES (?, ?, ?)",
+                           (p.product_id, part.component_id, part.quantity)))
+        part_texts.append(f"{part.quantity}x {part.component_id}")
+
+    if part_texts:
+        parts = ", ".join(part_texts)
+    else:
+        parts = "no parts"
+    summary = (f"Add {p.condition} product {p.product_id} '{p.name}' ({p.category}, "
+               f"{p.manufacturer_id}, €{p.unit_price:.2f}, stock {p.stock_qty}) with {parts}")
+    return _write(ctx, summary, statements)
 
 
 @agent.tool
@@ -175,9 +198,19 @@ def update_product(ctx: RunContext[Deps], product_id: str,
         changes["stock_qty"] = stock_qty
     if not changes:
         return "Nothing to change: give unit_price, stock_qty or both."
-    sets = ", ".join(f"{column} = ?" for column in changes)
-    return _write(ctx, f"Update {product_id}: " + ", ".join(f"{k} = {v}" for k, v in changes.items()),
-                  [(f"UPDATE product SET {sets} WHERE product_id = ?", (*changes.values(), product_id))])
+
+    set_parts = []                            # for the SQL,     e.g. ["unit_price = ?"]
+    texts = []                                # for the summary, e.g. ["unit_price = 99.0"]
+    params = []                               # the values for the ? slots
+    for column, value in changes.items():
+        set_parts.append(f"{column} = ?")
+        texts.append(f"{column} = {value}")
+        params.append(value)
+    params.append(product_id)                 # the last ? is the product ID
+
+    sql = "UPDATE product SET " + ", ".join(set_parts) + " WHERE product_id = ?"
+    summary = f"Update {product_id}: " + ", ".join(texts)
+    return _write(ctx, summary, [(sql, tuple(params))])
 
 
 @agent.tool
@@ -188,7 +221,8 @@ def delete_product(ctx: RunContext[Deps], product_id: str) -> str:
 
 
 def ask_user(summary: str) -> bool:
-    return input(f"\n  The assistant wants to: {summary}\n  Apply? [y/N] ").strip().lower() == "y"
+    answer = input(f"\n  The assistant wants to: {summary}\n  Apply? [y/N] ")
+    return answer.strip().lower() == "y"
 
 
 def main() -> None:
@@ -204,7 +238,10 @@ def main() -> None:
     session = f"chat-{uuid.uuid4().hex[:12]}"
     history = []
     try:
-        while (question := input("\nYou: ").strip()):
+        while True:
+            question = input("\nYou: ").strip()
+            if not question:                  # an empty line ends the chat
+                break
             try:
                 with trace("answer-question", input=question, session_id=session,
                            tags=["assistant"], metadata={"model": str(model)}) as t:

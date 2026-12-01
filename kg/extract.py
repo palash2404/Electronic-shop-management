@@ -84,7 +84,10 @@ def read_sheet(path: Path) -> str:
     """The text of a datasheet. PDFs are read with pypdf."""
     if path.suffix.lower() == ".pdf":
         from pypdf import PdfReader
-        return "\n".join(page.extract_text() or "" for page in PdfReader(path).pages)
+        pages = []
+        for page in PdfReader(path).pages:
+            pages.append(page.extract_text() or "")     # "" if a page has no text
+        return "\n".join(pages)
     return path.read_text(encoding="utf-8")
 
 
@@ -152,10 +155,17 @@ class Plan:
 
 def make_plan(sheet: Datasheet, fetch=query) -> Plan:
     """Convert units, check CAS numbers and match against what the database knows."""
-    makers = {r["name"].lower(): r["manufacturer_id"] for r in fetch("SELECT * FROM manufacturer")}
-    materials = fetch("SELECT * FROM material")
-    by_cas = {r["cas_number"]: r for r in materials if r["cas_number"]}
-    by_name = {r["name"].lower(): r for r in materials}
+    # Lookup tables for what the database already knows.
+    makers = {}                               # manufacturer name -> its ID
+    for row in fetch("SELECT * FROM manufacturer"):
+        makers[row["name"].lower()] = row["manufacturer_id"]
+
+    by_cas = {}                               # CAS number -> material row
+    by_name = {}                              # material name -> material row
+    for row in fetch("SELECT * FROM material"):
+        if row["cas_number"]:
+            by_cas[row["cas_number"]] = row
+        by_name[row["name"].lower()] = row
 
     stated = sheet.manufacturer.strip()
     # "CellCore Co., Ltd." should still find CellCore: the longest known name inside the stated one.
@@ -172,7 +182,9 @@ def make_plan(sheet: Datasheet, fetch=query) -> Plan:
 
     for s in sheet.substances:
         name = s.name.strip()
-        cas = s.cas_number.strip() if s.cas_number and s.cas_number.strip() not in ("", "-") else None
+        cas = None
+        if s.cas_number and s.cas_number.strip() not in ("", "-"):
+            cas = s.cas_number.strip()
         if cas and not cas_ok(cas):
             plan.problems.append(f"{name}: CAS number '{cas}' fails the check digit test.")
             continue
@@ -194,10 +206,21 @@ def make_plan(sheet: Datasheet, fetch=query) -> Plan:
             plan.problems.append(f"{name}: mass must be above 0 g (read {s.amount} {s.unit}).")
             continue
 
-        known = by_cas.get(cas) if cas else by_name.get(name.lower())
-        hazard = s.hazard_note if s.hazard_note and not NO_HAZARD.match(s.hazard_note) else None
-        line = Line(known["name"] if known else name, cas, mass,
-                    known["material_id"] if known else None, hazard)
+        # Is this material already in the database? Look by CAS number, or by name without one.
+        if cas:
+            known = by_cas.get(cas)
+        else:
+            known = by_name.get(name.lower())
+
+        hazard = None
+        if s.hazard_note and not NO_HAZARD.match(s.hazard_note):
+            hazard = s.hazard_note
+
+        if known:
+            line = Line(known["name"], cas, mass, known["material_id"], hazard)
+        else:
+            line = Line(name, cas, mass, None, hazard)
+
         same = None                   # is this material already in the plan?
         for earlier in plan.lines:
             if earlier.cas == line.cas and earlier.name.lower() == line.name.lower():
@@ -222,8 +245,14 @@ def _next_id(prefix: str, taken: list[str], offset: int = 0) -> str:
 
 def statements(plan: Plan, fetch=query) -> tuple[str, list[tuple[str, tuple]]]:
     """The SQL for a plan, with a one-paragraph summary for the confirmation prompt."""
-    component_id = _next_id("C", [r["component_id"] for r in fetch("SELECT component_id FROM component")])
-    material_ids = [r["material_id"] for r in fetch("SELECT material_id FROM material")]
+    component_ids = []
+    for row in fetch("SELECT component_id FROM component"):
+        component_ids.append(row["component_id"])
+    component_id = _next_id("C", component_ids)
+
+    material_ids = []
+    for row in fetch("SELECT material_id FROM material"):
+        material_ids.append(row["material_id"])
 
     sql = [("INSERT INTO component (component_id, name, component_type, manufacturer_id, recyclable)"
             " VALUES (?, ?, ?, ?, ?)",
@@ -245,13 +274,22 @@ def statements(plan: Plan, fetch=query) -> tuple[str, list[tuple[str, tuple]]]:
 
 
 def show(plan: Plan) -> None:
+    maker_id = plan.manufacturer_id or "unknown"      # "x or y": x, or y if x is empty
+    if plan.recyclable:
+        recyclable = "yes"
+    else:
+        recyclable = "no"
     print(f"\n{plan.name}")
     print(f"  type {plan.component_type} | manufacturer {plan.manufacturer}"
-          f" ({plan.manufacturer_id or 'unknown'}) | recyclable {'yes' if plan.recyclable else 'no'}")
+          f" ({maker_id}) | recyclable {recyclable}")
+
     for line in plan.lines:
         where = line.material_id or "NEW"
-        hazard = f"   [{line.hazard_note}]" if line.hazard_note else ""
-        print(f"  {where:4} {line.name:30} {line.cas or '-':12} {line.mass_g:>9.3f} g{hazard}")
+        cas = line.cas or "-"
+        hazard = ""
+        if line.hazard_note:
+            hazard = f"   [{line.hazard_note}]"
+        print(f"  {where:4} {line.name:30} {cas:12} {line.mass_g:>9.3f} g{hazard}")
     for text in plan.notes:
         print(f"  note: {text}")
     for text in plan.problems:
@@ -266,7 +304,13 @@ def main() -> None:
     os.environ.setdefault("OLLAMA_BASE_URL", "http://localhost:11434/v1")
     model = os.environ.get("ESHOP_MODEL", DEFAULT_MODEL)
 
-    paths = [Path(a) for a in sys.argv[1:] if a != "--save"]
+    save = False
+    paths = []
+    for arg in sys.argv[1:]:
+        if arg == "--save":
+            save = True
+        else:
+            paths.append(Path(arg))
     if not paths:
         sys.exit("Usage: python -m kg.extract <datasheet.txt|.pdf> [--save]")
     setup_tracing()
@@ -274,7 +318,7 @@ def main() -> None:
     session = f"import-{uuid.uuid4().hex[:12]}"
     try:
         for path in paths:
-            import_sheet(path, model, save="--save" in sys.argv, session=session)
+            import_sheet(path, model, save=save, session=session)
     finally:
         flush()
 
@@ -284,7 +328,9 @@ def import_sheet(path: Path, model: str, save: bool, session: str | None = None)
     # One datasheet is one trace: the file goes in, the checked plan comes out.
     with trace("extract-datasheet", input={"file": path.name}, session_id=session,
                tags=["extraction"], metadata={"model": str(model)}) as t:
-        plan = make_plan(extract(read_sheet(path), model))
+        text = read_sheet(path)               # 1. the file as text
+        sheet = extract(text, model)          # 2. the model fills in the form
+        plan = make_plan(sheet)               # 3. plain code checks it
         t.update(output=asdict(plan))
     show(plan)
     if not save:
@@ -293,7 +339,8 @@ def import_sheet(path: Path, model: str, save: bool, session: str | None = None)
         print("  Not saved: fix the problems above first.")
         return
     summary, sql = statements(plan)
-    if input(f"\n  {summary}\n  Apply? [y/N] ").strip().lower() != "y":
+    answer = input(f"\n  {summary}\n  Apply? [y/N] ")
+    if answer.strip().lower() != "y":
         print("  Not saved.")
         return
     try:
